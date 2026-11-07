@@ -184,6 +184,29 @@ def test_file_batch_checkpoint_resume_after_crash_mid_batch(hourly_dir, tmp_path
     assert not resumed.cp_path.exists()
 
 
+@pytest.mark.parametrize("file_batch", [1, 4])
+def test_coarser_ts_subsamples_source(hourly_dir, tmp_path, reference, caplog, file_batch):
+    ''' ts=3 on hourly files keeps only the on-grid steps, with values equal to the hourly run '''
+    out = tmp_path / "3h"
+    cfg = _make_run_cfg(hourly_dir, out, file_batch=file_batch, time_batch=None)
+    cfg.domain.ts = 3
+    with caplog.at_level("INFO", logger="regridder"):
+        PreProcessing(cfg)()
+
+    sst, missing = _read_store(out)
+    ref_sst, _ = reference
+    assert sst.shape[0] == 4 and not missing.any()  # 00, 03, 06, 09
+    np.testing.assert_allclose(sst, ref_sst[::3], equal_nan=True)
+    assert "skipped 6 source steps not on the domain.ts grid" in caplog.text
+
+
+def test_matching_ts_skips_nothing(hourly_dir, tmp_path, caplog):
+    cfg = _make_run_cfg(hourly_dir, tmp_path / "out", file_batch=3, time_batch=None)
+    with caplog.at_level("INFO", logger="regridder"):
+        PreProcessing(cfg)()
+    assert "not on the domain.ts grid" not in caplog.text
+
+
 def test_run_with_land_mask_saves_land_and_valid_masks(hourly_dir, tmp_path):
     out = tmp_path / "out"
     cfg = _make_run_cfg(hourly_dir, out, file_batch=3, time_batch=None)

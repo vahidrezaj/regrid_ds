@@ -35,7 +35,7 @@ pair_vars_list:
   - [var33, var34]
 
 # hourly source files
-file_batch: 365
+file_batch: 200
 
 reader_fn:
   _target_: readers.read_nc

@@ -53,6 +53,7 @@ py-modules = [
     "fill_gaps",
     "land_mask",
     "spatial_fill",
+    "compute_stat",
 ]
 
 [tool.setuptools.package-dir]

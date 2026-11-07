@@ -5,21 +5,22 @@ preproc_cls:
   _partial_: true
 
 # domain_size in km
-domain_size: 2100
-grid_size: 211
+domain_size: 2167.5 #2100
+grid_size: 256 # 211
 alpha_deg: 25
 lat_0: 70.5
 lon_0: -2
 
 from_to:  # // [start included, end excluded) -- 1993 is missing from the source entirely
-  - 1994-01-01T00:00
-  - 2025-01-01T00:00
-ts: 1 # // time-step in `hour`
+  - 2018-01-01T00:00
+  - 2024-12-31T23:00
+ts: 3 # // time-step in `hour`
 
 # Zarr writer:
-time_chunk: 1     # // in `hour`, smallest unit a reader decompresses
-time_shard: 168   # // in `hour` (1 week), chunks grouped in one file; multiple of time_chunk
+time_chunk: 1     # // in time-step
+time_shard: 730   # // in time-step
 clevel: 3
+time_batch: 365
 
 # per-dataset filename-match tokens, one file queue per token. For nemo_ocean, order is positional, not priority (see NemoOceanReader.__call__)
 file_match:

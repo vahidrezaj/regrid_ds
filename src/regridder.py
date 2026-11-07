@@ -328,6 +328,8 @@ class PreProcessing:
         # loop over files:
         start_time = monotonic()
         processed = 0
+        busy_s = 0.0  # time spent on processed files only, for avg/ETA
+        skipped_steps = 0
         while self.avail_files and self.avail_files[0]:
             iter_start = monotonic()
             files = [row[:self.file_batch] for row in self.avail_files]
@@ -341,6 +343,12 @@ class PreProcessing:
             time = np.asarray(time, dtype=self.time_vector.dtype)
             time_mask = (time >= self.time_vector[0]) & \
                         (time <= self.time_vector[-1])
+            if self.time_interp_method is None:
+                # keep only steps on the domain.ts grid (e.g. hourly source, ts=3).
+                # With time_interp_method, _fill_time_gaps resamples onto it instead.
+                on_grid = np.isin(time, self.time_vector)
+                skipped_steps += int((time_mask & ~on_grid).sum())
+                time_mask &= on_grid
             time = time[time_mask]
             if time.size == 0:
                 # this file doesn't have data in the range of time_vector
@@ -385,11 +393,12 @@ class PreProcessing:
             self._update_cp()
 
             processed += len(files[0])
+            busy_s += write_time - iter_start
             remaining = len(self.avail_files[0]) if self.avail_files else 0
             elapsed = write_time - start_time
-            avg = elapsed / processed
+            avg = busy_s / processed
             eta = avg * remaining
-            pct = 100 * processed / self.total_files
+            pct = 100 * (self.total_files - remaining) / self.total_files
             names = ", ".join(
                 row[0].name if len(row) == 1 else f"{row[0].name}..{row[-1].name}" for row in files
             )
@@ -409,6 +418,11 @@ class PreProcessing:
             "[%s] completed: %d files processed in %s",
             self.dataset_name, processed, _fmt_duration(monotonic() - start_time),
         )
+        if skipped_steps:
+            logger.info(
+                "[%s] skipped %d source steps not on the domain.ts grid", self.dataset_name,
+                skipped_steps,
+            )
         valid = self.regrid_pipeline.valid_mask
         if valid is not None:
             ocean = (~self.regrid_pipeline.land_mask).sum()
