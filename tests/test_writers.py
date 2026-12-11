@@ -5,7 +5,7 @@ import pytest
 import xarray as xr
 from pyproj import CRS
 
-from writers import ZarrDataWriter, save_static_npz
+from writers import ZarrDataWriter, replace_time_steps, save_static_npz
 
 # mirrors the literal description writers.py::_initialize attaches to alpha_ref
 ALPHA_REF_DESCRIPTION = (
@@ -195,6 +195,37 @@ def test_sharded_write(tmp_path, target_grid, time_vector):
     assert len(list((zarr_path / "sst" / "c").iterdir())) == 3
 
 
+def test_replace_time_steps(tmp_path, target_grid, time_vector):
+    zarr_path = str(tmp_path / "test.zarr")
+    writer = ZarrDataWriter(
+        zarr_path=zarr_path, time_vector=time_vector, variable_names=["sst", "ssh"],
+        target_grid=target_grid, time_chunk=1, time_shard=4,
+    )
+    writer.write(_make_chunk(time_vector[:9], ["sst", "ssh"], target_grid, 1.0))
+    writer.close()
+
+    # scattered steps across two shards, unsorted
+    steps = [6, 1, 2]
+    new = np.stack([np.full((4, 4), s, dtype=np.float32) for s in steps])
+    replace_time_steps(zarr_path, "sst", time_vector[steps], new)
+    # single step
+    replace_time_steps(zarr_path, "sst", time_vector[9], np.full((1, 4, 4), 9.0))
+
+    with xr.open_zarr(zarr_path, consolidated=True) as ds:
+        expected = np.ones(len(time_vector), dtype=np.float32)
+        expected[steps] = steps
+        expected[9] = 9.0
+        np.testing.assert_array_equal(ds["sst"].values[:, 2, 3], expected)
+        assert np.all(ds["ssh"].values[:9] == 1.0)
+        # step 9 was missing, now filled
+        assert not ds["missing_mask"].values.any()
+
+    with pytest.raises(ValueError, match="shape"):
+        replace_time_steps(zarr_path, "sst", time_vector[:2], np.zeros((2, 3, 4)))
+    with pytest.raises(ValueError, match="not in store"):
+        replace_time_steps(zarr_path, "sst", np.datetime64("2021-01-01T00"), np.zeros((1, 4, 4)))
+
+
 def test_time_shard_must_be_multiple_of_chunk(tmp_path, target_grid, time_vector):
     with pytest.raises(ValueError, match="multiple"):
         ZarrDataWriter(
@@ -353,6 +384,62 @@ def test_reopen_validates_configuration(tmp_path, target_grid, time_vector):
             target_grid=rotated_grid,
             time_chunk=4,
         )
+
+
+@pytest.mark.parametrize("time_chunk, time_shard", [(4, None), (1, 4)])
+def test_extend_grows_store_keeping_old_data(tmp_path, target_grid, time_vector,
+                                             time_chunk, time_shard):
+    ''' extend=True: a later from_to end grows the store; old data and masks are untouched,
+    new steps start as NaN/missing (incl. those in the old last partial chunk/shard) '''
+    zarr_path = str(tmp_path / "test.zarr")
+
+    def open_writer(tv, extend=False):
+        return ZarrDataWriter(
+            zarr_path=zarr_path, time_vector=tv, variable_names=["sst"],
+            target_grid=target_grid, time_chunk=time_chunk, time_shard=time_shard,
+            extend=extend,
+        )
+
+    writer = open_writer(time_vector)
+    writer.write(_make_chunk(time_vector[0:9], ["sst"], target_grid, 1.0))
+    # fill_gaps adds interp_mask: it must grow too
+    xr.Dataset({"interp_mask": ("time", np.zeros(len(time_vector), dtype=bool))}).to_zarr(
+        zarr_path, mode="a", consolidated=True,
+    )
+
+    longer = np.arange(time_vector[0], np.datetime64("2020-01-01T16"), np.timedelta64(1, "h"))
+    with pytest.raises(ValueError, match="extend=true"):
+        open_writer(longer)  # not without extend
+
+    writer = open_writer(longer, extend=True)
+    assert writer.last_written[0] == time_vector[8]
+    writer.write(_make_chunk(longer[12:14], ["sst"], target_grid, 2.0))
+    open_writer(longer, extend=True)  # already extended: no-op
+
+    with xr.open_zarr(zarr_path, consolidated=True) as ds:
+        np.testing.assert_array_equal(ds["time"].values, longer)
+        expected = np.full(len(longer), np.nan, dtype=np.float32)
+        expected[0:9], expected[12:14] = 1.0, 2.0
+        np.testing.assert_array_equal(ds["sst"].values[:, 0, 0], expected)
+        np.testing.assert_array_equal(ds["missing_mask"].values, np.isnan(expected))
+        assert not ds["interp_mask"].values.any()
+        assert ds["interp_mask"].sizes["time"] == len(longer)
+
+
+def test_extend_rejects_changed_start_or_step(tmp_path, target_grid, time_vector):
+    zarr_path = str(tmp_path / "test.zarr")
+    ZarrDataWriter(zarr_path=zarr_path, time_vector=time_vector, variable_names=["sst"],
+                   target_grid=target_grid, time_chunk=4)
+
+    later_start = np.arange(np.datetime64("2020-01-01T01"), np.datetime64("2020-01-01T16"),
+                            np.timedelta64(1, "h"))
+    other_step = np.arange(time_vector[0], np.datetime64("2020-01-02T00"),
+                           np.timedelta64(2, "h"))
+    shorter = time_vector[:-2]
+    for tv in (later_start, other_step, shorter):
+        with pytest.raises(ValueError, match="time_vector mismatch"):
+            ZarrDataWriter(zarr_path=zarr_path, time_vector=tv, variable_names=["sst"],
+                           target_grid=target_grid, time_chunk=4, extend=True)
 
 
 def test_alpha_ref_saved_only_when_rotated(tmp_path, target_grid, time_vector):

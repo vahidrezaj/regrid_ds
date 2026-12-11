@@ -150,6 +150,32 @@ def test_file_batch_matches_per_file_run(hourly_dir, tmp_path, reference, file_b
     assert not pp.cp_path.exists()
 
 
+@pytest.mark.parametrize("file_batch", [1, 4])
+def test_extend_matches_full_run(hourly_dir, tmp_path, reference, file_batch):
+    ''' run to 06:00, then extend=true to 12:00 over all files: same store as one full run,
+    and the overlap files' steps (already in the store) are trimmed, never rewritten '''
+    out = tmp_path / "extend"
+    cfg = _make_run_cfg(hourly_dir, out, file_batch, time_batch=None)
+    cfg.domain.from_to = ["2000-01-01T00:00", "2000-01-01T06:00"]
+    PreProcessing(cfg)()
+
+    cfg = _make_run_cfg(hourly_dir, out, file_batch, time_batch=None)
+    cfg.extend = True
+    pp = PreProcessing(cfg)
+    real_write, written = pp.writer.write, []
+    def spy_write(ds):
+        written.extend(ds["time"].values)
+        real_write(ds)
+    pp.writer.write = spy_write
+    pp()
+
+    assert min(written) == np.datetime64("2000-01-01T06:00")
+    sst, missing = _read_store(out)
+    ref_sst, ref_missing = reference
+    np.testing.assert_array_equal(missing, ref_missing)
+    np.testing.assert_allclose(sst, ref_sst, equal_nan=True)
+
+
 def test_file_batch_checkpoint_resume_after_crash_mid_batch(hourly_dir, tmp_path, reference):
     ''' a crash partway through a batch must leave the checkpoint at the start of that
     batch (not past it, not mid-batch), and a fresh instance must resume from there '''

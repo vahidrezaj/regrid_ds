@@ -255,7 +255,12 @@ class PreProcessing:
             time_chunk=self.time_chunk,
             time_shard=self.time_shard,
             clevel=cfg.domain.clevel,
+            extend=bool(cfg.get("extend", False)),
         )
+        # extend=true: source steps up to the store's last written one are already there
+        # (overlap with the old run), so they're trimmed instead of regridded + rewritten
+        last = self.writer.last_written
+        self.extend_after = last[0] if cfg.get("extend", False) and last is not None else None
         # before any data, so a store with a different land mask fails early
         self.writer.write_land_mask(land_mask)
 
@@ -343,6 +348,8 @@ class PreProcessing:
             time = np.asarray(time, dtype=self.time_vector.dtype)
             time_mask = (time >= self.time_vector[0]) & \
                         (time <= self.time_vector[-1])
+            if self.extend_after is not None:
+                time_mask &= time > self.extend_after
             if self.time_interp_method is None:
                 # keep only steps on the domain.ts grid (e.g. hourly source, ts=3).
                 # With time_interp_method, _fill_time_gaps resamples onto it instead.

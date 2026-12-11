@@ -13,6 +13,7 @@ output_path: ${save_to}/${dataset.source}_${domain.name}${output_suffix}
 verbose: false
 mode: run  # // one of: run, land_mask, dry_run, check, rechunk, fill_gaps
 gap_len: null  # // mode=fill_gaps: longest run of missing timesteps to interpolate over
+extend: false  # // mode=run: grow an existing store to a later from_to end (same start/ts)
 
 
 # //log format//

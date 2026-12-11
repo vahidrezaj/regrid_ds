@@ -5,14 +5,14 @@ preproc_cls:
   _partial_: true
 
 # domain_size in km
-domain_size: 2167.5 #2100
-grid_size: 256 # 211
+domain_size: 2048 #2100
+grid_size: 128 # 211  # res= 2048/(128-1)
 alpha_deg: 25
 lat_0: 70.5
 lon_0: -2
 
 from_to:  # // [start included, end excluded) -- 1993 is missing from the source entirely
-  - 2018-01-01T00:00
+  - 2000-01-01T00:00
   - 2024-12-31T23:00
 ts: 3 # // time-step in `hour`
 

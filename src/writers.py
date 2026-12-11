@@ -32,6 +32,7 @@ land_mask.npz (built once by mode=land_mask, shared per source/domain):
     - crs        scalar    : projection info
 '''
 
+import logging
 import os
 from pathlib import Path
 
@@ -40,6 +41,8 @@ import numpy as np
 import xarray as xr
 import zarr
 from zarr.codecs import BloscCodec
+
+logger = logging.getLogger(__name__)
 
 
 def save_static_npz(path, arrays: dict, target_grid: dict):
@@ -68,6 +71,32 @@ def save_static_npz(path, arrays: dict, target_grid: dict):
     with tmp_path.open("wb") as f:
         np.savez(f, **payload)
     os.replace(tmp_path, path)
+
+
+def replace_time_steps(zarr_path, var, time, data):
+    '''
+    Overwrite `var` at the given timestamps of a saved store with `data` (T, H, W), in place.
+    Replaced steps get missing_mask=False; interp_mask and valid_mask are left untouched.
+    '''
+    time = np.atleast_1d(np.asarray(time, dtype="datetime64[ns]"))
+    data = np.asarray(data)
+
+    store = zarr.open_group(zarr_path, mode="a")
+    arr = store[var]
+    if data.shape != (len(time), *arr.shape[1:]):
+        raise ValueError(f"data shape {data.shape} doesn't match "
+                         f"({len(time)}, {arr.shape[1]}, {arr.shape[2]})")
+
+    with xr.open_zarr(zarr_path, consolidated=True) as ds:
+        stored_time = ds["time"].values.astype("datetime64[ns]")
+    positions = np.searchsorted(stored_time, time)
+    bad = (positions >= len(stored_time)) | (stored_time[np.minimum(positions, len(stored_time) - 1)] != time)
+    if bad.any():
+        raise ValueError(f"times not in store: {time[bad]}")
+
+    arr[positions, :, :] = data.astype(arr.dtype)
+    store["missing_mask"][positions] = False
+    logger.info("[%s] replaced %d steps of %s", Path(zarr_path).name, len(time), var)
 
 
 
@@ -106,6 +135,9 @@ class ZarrDataWriter:
         Blosc/zstd compression level.
     dtype : np.floating, default np.float32
         Storage dtype for data variables. Must be floating-point.
+    extend : bool, default False
+        If an existing store's time axis is a strict prefix of `time_vector` (same start and
+        step, later end), grow it instead of raising (see `_extend_time`).
 
     Notes
     -----
@@ -127,6 +159,7 @@ class ZarrDataWriter:
         time_shard=None,
         clevel=3,
         dtype=np.float32,
+        extend=False,
     ):
         if not np.issubdtype(dtype, np.floating):
             raise ValueError(
@@ -147,6 +180,7 @@ class ZarrDataWriter:
         self.time_shard = time_shard
         self.clevel = clevel
         self.dtype = dtype
+        self.extend = extend
 
         # variables whose descriptive attrs have already been captured
         self._attrs_written = set()
@@ -161,7 +195,9 @@ class ZarrDataWriter:
             raise ValueError(f"duplicate target variable names in variable_attrs: {store_names}")
 
         if os.path.exists(self.zarr_path):
-            self._validate_existing()
+            n_stored = self._validate_existing()
+            if n_stored < len(self.time_vector):
+                self._extend_time(n_stored)
         else:
             self._initialize()
 
@@ -184,13 +220,24 @@ class ZarrDataWriter:
             self.last_written = None
 
     def _validate_existing(self):
-        ''' check an existing store matches this writer's configuration '''
+        ''' check an existing store matches this writer's configuration, return its time length.
+        With `extend`, the stored time axis may also be a strict prefix of `time_vector` '''
         existing = xr.open_zarr(self.zarr_path, consolidated=True)
         try:
-            if not np.array_equal(existing["time"].values, self.time_vector):
-                raise ValueError(
-                    f"time_vector mismatch with existing store at {self.zarr_path}"
+            stored_time = existing["time"].values
+            n_stored = len(stored_time)
+            if not np.array_equal(stored_time, self.time_vector):
+                # NOTE: only a later end is allowed, any other change would shift old data
+                is_prefix = (
+                    n_stored < len(self.time_vector)
+                    and np.array_equal(self.time_vector[:n_stored], stored_time)
                 )
+                if not (self.extend and is_prefix):
+                    hint = (" (only the from_to end can move later; extend=true to grow it)"
+                            if is_prefix else "")
+                    raise ValueError(
+                        f"time_vector mismatch with existing store at {self.zarr_path}{hint}"
+                    )
 
             missing = set(self._store_name.values()) - set(existing.data_vars)
             if missing:
@@ -243,6 +290,55 @@ class ZarrDataWriter:
                 )
         finally:
             existing.close()
+        return n_stored
+
+    def _extend_time(self, n_stored):
+        '''
+        Grow every time-dim array of the existing store from `n_stored` to len(time_vector).
+        New steps are NaN with missing_mask=True, old data is untouched (only the last
+        partial shard file is rewritten).
+        NOTE: metadata is consolidated last, so a crash before that still shows the old axis
+        and rerunning with extend=true just redoes this (resizing is idempotent).
+        '''
+        nt = len(self.time_vector)
+        tail = slice(n_stored, nt)
+        group = zarr.open_group(self.zarr_path, mode="a", use_consolidated=False)
+
+        time_arrays = {
+            name: arr for name, arr in group.arrays()
+            if (arr.metadata.dimension_names or (None,))[0] == "time"
+        }
+        for name, arr in time_arrays.items():
+            if name != "time":
+                arr.resize((nt, *arr.shape[1:]))
+
+        # new steps of the old last partial chunk: set explicitly, don't trust its padding
+        for name in self._store_name.values():
+            arr = time_arrays[name]
+            end = min(-(-n_stored // arr.chunks[0]) * arr.chunks[0], nt)
+            if end > n_stored:
+                arr[n_stored:end] = np.nan
+        time_arrays["missing_mask"][tail] = True
+        if "interp_mask" in time_arrays:
+            time_arrays["interp_mask"][tail] = False
+
+        # time last: encoded with the store's own units/calendar
+        t = time_arrays["time"]
+        values, _, _ = xr.coding.times.encode_cf_datetime(
+            self.time_vector[tail], t.attrs["units"], t.attrs.get("calendar"), dtype=t.dtype,
+        )
+        t.resize((nt,))
+        t[tail] = values
+
+        zarr.consolidate_metadata(self.zarr_path)
+
+        with xr.open_zarr(self.zarr_path, consolidated=True) as ds:
+            if not np.array_equal(ds["time"].values, self.time_vector):
+                raise RuntimeError(f"extending {self.zarr_path} gave a wrong time axis")
+        logger.info(
+            "extended %s: %d -> %d steps (%s -> %s)", self.zarr_path, n_stored, nt,
+            self.time_vector[n_stored], self.time_vector[-1],
+        )
 
     def _initialize(self):
         ''' init Zarr dataset '''
